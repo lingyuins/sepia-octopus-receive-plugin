@@ -85,7 +85,10 @@ test('protocolFor maps anthropic/gemini and rejects unsupported types', () => {
   assert.equal(M.protocolFor(9), null) // Codex
   assert.equal(M.strategyFor(4), 'weighted')
   assert.equal(M.strategyFor(1), 'round-robin')
-  assert.equal(M.strategyFor(5), 'priority')
+  assert.equal(M.strategyFor(5), 'p2c')
+  assert.equal(M.strategyFor(3), 'priority')
+  assert.equal(M.strategyFor(4, 600), 'sticky') // session affinity wins over mode
+  assert.equal(M.strategyFor(3, 0), 'priority')
 })
 
 test('priceMicros converts $/M to integer micros', () => {
@@ -95,10 +98,15 @@ test('priceMicros converts $/M to integer micros', () => {
   assert.equal(M.priceMicros(0.0000001), 1)
 })
 
-test('regexToGlobs converts simple alternations and rejects real regex', () => {
+test('regexToGlobs keeps Octopus unanchored semantics and rejects real regex', () => {
   assert.deepEqual(M.regexToGlobs('^gpt-4.*$'), ['gpt-4*'])
-  assert.deepEqual(M.regexToGlobs('claude-a|claude-b'), ['claude-a', 'claude-b'])
+  // Unanchored regex matches anywhere → the glob is wrapped in stars.
+  assert.deepEqual(M.regexToGlobs('claude-a|claude-b'), ['*claude-a*', '*claude-b*'])
+  assert.deepEqual(M.regexToGlobs('^claude'), ['claude*'])
+  assert.deepEqual(M.regexToGlobs('turbo$'), ['*turbo'])
+  assert.deepEqual(M.regexToGlobs('^gpt.*turbo$'), ['gpt*turbo'])
   assert.equal(M.regexToGlobs('gpt-4(?!turbo)'), null)
+  assert.equal(M.regexToGlobs('gpt-4.5'), null) // bare dot is a metacharacter
   assert.equal(M.regexToGlobs(''), null)
 })
 
@@ -265,9 +273,10 @@ test('mapKeys narrows category-restricted keys to matching route models', () => 
 
 test('buildPlan orders phases and resolvePhases fills id-based routes/prices', () => {
   const plan = M.buildPlan(backup, { providers: [], routes: [], groups: [] })
-  assert.deepEqual(plan.phases.map((phase) => phase.id), ['providers', 'routes', 'prices', 'keys'])
+  assert.deepEqual(plan.phases.map((phase) => phase.id), ['providers', 'routes', 'prices', 'keys', 'settings'])
   assert.equal(plan.phases[0].requests.length, 3) // 1 group + 2 providers
   assert.equal(plan.phases[3].requests.length, 2) // keys
+  assert.equal(plan.phases[4].requests.length, 0) // no settings rows in this backup
   const resolved = M.resolvePhases(plan, backup, providerIds, [])
   assert.equal(resolved.routes.requests.length, 1)
   assert.deepEqual(resolved.routes.requests[0].body.candidates, [[2, 'm2'], [1, 'm1']])
@@ -279,6 +288,158 @@ test('mapKeys skips keys whose name already exists (idempotent re-import)', () =
   assert.equal(requests.length, 1) // only "All" remains
   assert.equal(requests[0].name, 'All')
   assert.ok(skipped.some((item) => item.name === 'Phone' && /already exists/.test(item.reason)))
+})
+
+test('mapProviders carries per-key model scopes and custom_model entries', () => {
+  const scoped = {
+    channels: [{ id: 1, name: 'Scoped', type: 0, base_urls: [{ url: 'https://s/v1' }], model: 'm1,m2', custom_model: 'm2,m3' }],
+    channel_keys: [
+      { channel_id: 1, channel_key: 'sk-full', enabled: true, priority: 0 },
+      { channel_id: 1, channel_key: 'sk-partial', enabled: true, priority: 1, supported_models: 'm1, m3' },
+    ],
+  }
+  const { requests } = M.mapProviders(scoped, [], [])
+  const body = requests.find((request) => request.kind === 'provider').body
+  assert.deepEqual(body.models, ['m1', 'm2', 'm3']) // custom_model merged, deduped
+  assert.deepEqual(body.key_models, [{ secret: 'sk-partial', models: ['m1', 'm3'] }])
+})
+
+test('mapProviders normalizes custom suffix_mode endpoints and reuses raw-stored ones', () => {
+  const pasted = {
+    channels: [{ id: 1, name: 'Pasted', type: 0, base_urls: [{ url: 'https://p/v1/chat/completions', suffix_mode: 'custom' }], model: 'm' }],
+    channel_keys: [{ channel_id: 1, channel_key: 'k', enabled: true }],
+  }
+  const fresh = M.mapProviders(pasted, [], [])
+  assert.equal(fresh.requests.find((request) => request.kind === 'provider').body.endpoint, 'https://p') // mirrors Octopus trimKnownOpenAIEndpointPath; Sepia re-appends /v1
+  // A provider stored by an older plugin version keeps the raw address; the
+  // re-import must reuse it instead of creating a duplicate.
+  const reused = M.mapProviders(pasted, [{ name: 'Pasted', id: 5, endpoint: 'https://p/v1/chat/completions' }], [])
+  assert.equal(reused.requests.filter((request) => request.kind === 'provider').length, 0)
+  assert.equal(reused.providerMap.get(1), 'Pasted')
+  // Non-custom modes keep the address verbatim (Sepia appends its own /v1).
+  assert.equal(M.normalizeEndpoint({ url: 'https://x/v1/chat/completions' }, 'openai'), 'https://x/v1/chat/completions')
+})
+
+test('mapProviders drops v1 enc: keys with a disclosure instead of storing ciphertext', () => {
+  const v1 = {
+    channels: [{ id: 1, name: 'Old', type: 0, base_urls: [{ url: 'https://o/v1' }], model: 'm' }],
+    channel_keys: [
+      { channel_id: 1, channel_key: 'enc:abc', enabled: true, priority: 0 },
+      { channel_id: 1, channel_key: 'sk-live', enabled: true, priority: 1 },
+    ],
+  }
+  const { requests, skipped } = M.mapProviders(v1, [], [])
+  const body = requests.find((request) => request.kind === 'provider').body
+  assert.deepEqual(body.secrets, ['sk-live'])
+  assert.ok(skipped.some((item) => /enc: ciphertext/.test(item.reason)))
+  const allEnc = M.mapProviders({
+    channels: v1.channels,
+    channel_keys: [{ channel_id: 1, channel_key: 'enc:abc', enabled: true }],
+  }, [], [])
+  assert.equal(allEnc.requests.filter((request) => request.kind === 'provider').length, 0)
+})
+
+test('mapKeys skips enc: client secrets from v1 backups', () => {
+  const { requests, skipped } = M.mapKeys({ api_keys: [{ id: 1, name: 'V1', api_key: 'enc:xyz', enabled: true }] }, providerIds)
+  assert.equal(requests.length, 0)
+  assert.ok(skipped.some((item) => item.name === 'V1' && /enc: ciphertext/.test(item.reason)))
+})
+
+test('mapProviders discloses pool/node/proxy channel bindings', () => {
+  const bound = {
+    channels: [{ id: 1, name: 'Bound', type: 0, base_urls: [{ url: 'https://b/v1' }], model: 'm', pool_id: 2, node_id: 3, proxy_mode: 'pool' }],
+    channel_keys: [{ channel_id: 1, channel_key: 'k', enabled: true }],
+  }
+  const { requests, skipped } = M.mapProviders(bound, [], [])
+  assert.equal(requests.filter((request) => request.kind === 'provider').length, 1) // still imported
+  const reasons = skipped.map((item) => item.reason).join(' | ')
+  assert.match(reasons, /pool_id/)
+  assert.match(reasons, /node_id/)
+  assert.match(reasons, /proxy/)
+})
+
+test('mapCustomHeaders discloses invalid names and multiline values', () => {
+  const skipped = []
+  const rules = M.mapCustomHeaders([
+    { header_key: 'X-Ok', header_value: 'fine' },
+    { header_key: 'bad name', header_value: 'x' },
+    { header_key: 'X-Break', header_value: 'a\r\nInjected: 1' },
+  ], skipped, 'P')
+  assert.deepEqual(rules, [{ name: 'X-Ok', value: 'fine' }])
+  assert.ok(skipped.some((item) => /not a valid HTTP header name/.test(item.reason)))
+  assert.ok(skipped.some((item) => /single line/.test(item.reason)))
+})
+
+test('mapRoutes maps sticky sessions and discloses per-group knobs', () => {
+  const rich = {
+    groups: [{
+      id: 1, name: 'Sticky Group', mode: 1, endpoint_type: 'chat', session_keep_time: 600,
+      first_token_time_out: 30, attempt_time_out: 120, condition: '[{"key":"model","op":"contains","value":"gpt"}]',
+      thinking_mode: 'off', outbound_format: 'raw',
+    }],
+    group_items: [{ group_id: 1, channel_id: 8, model_name: 'm1', priority: 1 }],
+  }
+  const { requests, skipped } = M.mapRoutes(rich, providerIds, [])
+  assert.equal(requests[0].body.strategy, 'sticky')
+  const reasons = skipped.map((item) => item.reason).join(' | ')
+  assert.match(reasons, /session_keep_time 600s/)
+  assert.match(reasons, /per-group timeouts/)
+  assert.match(reasons, /condition routing/)
+  assert.match(reasons, /thinking_mode off/)
+  assert.match(reasons, /outbound_format raw/)
+  // Standard formats and auto thinking are not disclosed.
+  const plain = M.mapRoutes({
+    groups: [{ id: 2, name: 'Plain', mode: 3, endpoint_type: 'chat', thinking_mode: 'auto', outbound_format: 'responses' }],
+    group_items: [{ group_id: 2, channel_id: 8, model_name: 'm1', priority: 1 }],
+  }, providerIds, [])
+  assert.equal(plain.skipped.length, 0)
+})
+
+test('mapPrices carries cache-read and cache-write prices when configured', () => {
+  const cached = {
+    channels: [{ id: 8, model: 'm1', custom_model: 'm9' }],
+    llm_infos: [
+      { name: 'm1', input: 0.14, output: 0.28, cache_read: 0.014, cache_write: 0.175 },
+      { name: 'm9', input: 1, output: 2 },
+    ],
+  }
+  const requests = M.mapPrices(cached, providerIds)
+  assert.equal(requests.length, 2) // custom_model priced too
+  const m1 = requests.find((request) => request.body.model === 'm1').body
+  assert.equal(m1.cache_read_price_micros, 14000)
+  assert.equal(m1.cache_write_price_micros, 175000)
+  const m9 = requests.find((request) => request.body.model === 'm9').body
+  assert.equal(m9.cache_read_price_micros, undefined) // unset stays absent
+  assert.equal(m9.cache_write_price_micros, undefined)
+})
+
+test('mapSettings migrates equivalent settings and discloses the rest', () => {
+  const withSettings = {
+    settings: [
+      { key: 'relay_max_total_attempts', value: '8' },
+      { key: 'relay_log_content_enabled', value: 'true' },
+      { key: 'relay_log_keep_enabled', value: 'true' },
+      { key: 'relay_log_keep_period', value: '30' },
+      { key: 'relay_retry_count', value: '3' },
+      { key: 'circuit_breaker_threshold', value: '5' },
+    ],
+  }
+  const { requests, skipped, changes } = M.mapSettings(withSettings, {})
+  assert.equal(requests.length, 1)
+  assert.deepEqual(requests[0].body, { max_attempts: 8, log_bodies: true, body_retention_days: 30 })
+  assert.equal(changes.length, 3)
+  assert.ok(skipped.some((item) => item.name === 'relay_retry_count'))
+  assert.ok(skipped.some((item) => item.name === 'circuit_breaker_threshold'))
+  // Idempotent: stored values already match → no request.
+  const again = M.mapSettings(withSettings, { max_attempts: 8, log_bodies: true, body_retention_days: 30 })
+  assert.equal(again.requests.length, 0)
+  // Out-of-range attempts are disclosed, never clamped silently.
+  const big = M.mapSettings({ settings: [{ key: 'relay_max_total_attempts', value: '64' }] }, {})
+  assert.equal(big.requests.length, 0)
+  assert.ok(big.skipped.some((item) => /max_attempts range/.test(item.reason)))
+  // Retention off in Octopus → no retention migration.
+  const keepOff = M.mapSettings({ settings: [{ key: 'relay_log_keep_enabled', value: 'false' }, { key: 'relay_log_keep_period', value: '30' }] }, {})
+  assert.equal(keepOff.requests.length, 0)
 })
 test('mapProviders migrates custom_header and the codex header profile', () => {
   const { requests, skipped } = M.mapProviders(rewriteBackup, [], [])

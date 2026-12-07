@@ -42,7 +42,8 @@
   <div class="card" id="preview" hidden>
     <div class="counts" id="counts"></div>
     <label class="check"><input type="checkbox" id="importKeys" checked /> Import API keys (client keys)</label>
-    <label class="check"><input type="checkbox" id="importPrices" checked /> Import model pricing</label>
+    <label class="check"><input type="checkbox" id="importPrices" checked /> Import model pricing (incl. cache prices)</label>
+    <label class="check"><input type="checkbox" id="importSettings" /> Import gateway settings (attempt budget, body logging, retention)</label>
     <div class="row">
       <button id="run" class="primary" disabled>Import</button>
       <button id="reset" disabled>Reset</button>
@@ -68,7 +69,7 @@
   var logEl = document.getElementById('log')
   var backup = null
   var plan = null
-  var existing = { providers: [], routes: [], groups: [], keys: [] }
+  var existing = { providers: [], routes: [], groups: [], keys: [], settings: {} }
   var running = false
 
   function logLine(text, cls) {
@@ -112,12 +113,13 @@
       backup = JSON.parse(text)
       if (!backup || !Array.isArray(backup.channels)) throw new Error('Not an Octopus backup (missing channels)')
       logLine('Loading current gateway state…')
-      return Promise.all([adminGet('/api/v1/providers'), adminGet('/api/v1/routes'), adminGet('/api/v1/groups'), adminGet('/api/v1/keys')])
+      return Promise.all([adminGet('/api/v1/providers'), adminGet('/api/v1/routes'), adminGet('/api/v1/groups'), adminGet('/api/v1/keys'), adminGet('/api/v1/settings')])
     }).then(function (results) {
       existing.providers = results[0] || []
       existing.routes = results[1] || []
       existing.groups = results[2] || []
       existing.keys = results[3] || []
+      existing.settings = results[4] || {}
       plan = M.buildPlan(backup, existing)
       renderPreview()
       logLine('Analysis complete.', 'ok')
@@ -136,6 +138,7 @@
       routes: 'Routes',
       prices: 'Prices',
       keys: 'API keys',
+      settings: 'Setting changes',
     }
     var countsEl = document.getElementById('counts')
     countsEl.textContent = ''
@@ -143,11 +146,13 @@
     // provider phase, so show a dash until then. Rewrite rules are counted
     // while mapping providers (headers, param defaults and prompt rules).
     var summary = plan.rewrite || { rules: 0, updates: 0, skipped: 0 }
+    var changes = (plan.settings && plan.settings.changes) || []
     var known = {
       providers: plan.phases[0].requests.length - summary.updates,
       rewrite: summary.rules,
       rewriteUpdates: summary.updates,
       keys: plan.phases[3].requests.length,
+      settings: changes.length,
     }
     Object.keys(labels).forEach(function (id) {
       var cell = document.createElement('div')
@@ -165,6 +170,8 @@
     if (summary.rules > 0 || summary.skipped > 0) {
       logLine('Rewrite: ' + summary.rules + ' rule(s) will be migrated' + (summary.updates ? ' (' + summary.updates + ' existing provider(s) updated)' : '') + ', ' + summary.skipped + ' item(s) skipped — skipped rewriting is never reported as migrated.', summary.skipped ? 'err' : 'ok')
     }
+    changes.forEach(function (change) { logLine('setting ' + change) })
+    if (changes.length) logLine('Settings apply only when the "Import gateway settings" box is checked.', 'ok')
   }
 
   resetBtn.addEventListener('click', function () {
@@ -184,6 +191,7 @@
     logEl.textContent = ''
     var importPrices = document.getElementById('importPrices').checked
     var importKeys = document.getElementById('importKeys').checked
+    var importSettings = document.getElementById('importSettings').checked
     var done = 0, failed = 0, total = 0
     var progress = document.getElementById('progress')
     var providerIds = new Map()
@@ -236,6 +244,7 @@
         { id: 'routes', requests: resolved.routes.requests },
         { id: 'prices', requests: importPrices ? resolved.prices : [] },
         { id: 'keys', requests: importKeys ? plan.phases[3].requests : [] },
+        { id: 'settings', requests: importSettings ? plan.phases[4].requests : [] },
       ]
       total += phases.reduce(function (sum, phase) { return sum + phase.requests.length }, 0)
       progress.max = total || 1

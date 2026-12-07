@@ -62,13 +62,16 @@ function priceMicros(value) {
 }
 
 // Octopus group mode → Sepia routing strategy id.
-// 3 failover → priority (saved order); 5 auto → priority (Sepia has no
-// success-rate strategy; documented approximation).
-function strategyFor(mode) {
+// 3 failover → priority (saved order). 5 auto (success-rate driven) maps to
+// p2c, Sepia's load-aware approximation; a group with session_keep_time > 0
+// is sticky instead (the TTL itself has no Sepia equivalent — disclosed).
+function strategyFor(mode, sessionKeepTime) {
+  if (Number(sessionKeepTime) > 0) return 'sticky'
   switch (mode) {
     case 1: return 'round-robin'
     case 2: return 'random'
     case 4: return 'weighted'
+    case 5: return 'p2c'
     default: return 'priority'
   }
 }
@@ -78,27 +81,76 @@ function baseUrls(channel) {
   return urls.map((entry) => (entry && entry.url ? String(entry.url) : '')).filter(Boolean)
 }
 
+// The suffix_mode of one raw address entry (matched after trailing-slash
+// trim, like Octopus getBaseURLSuffixMode).
+function suffixModeOf(channel, url) {
+  const target = String(url).trim().replace(/\/+$/, '')
+  for (const entry of Array.isArray(channel.base_urls) ? channel.base_urls : []) {
+    if (entry && String(entry.url || '').trim().replace(/\/+$/, '') === target) return entry.suffix_mode
+  }
+  return ''
+}
+
+// v1 backups carry source-instance enc: ciphertext that no other gateway can
+// decrypt (Octopus issue #247); importing it would store dead credentials.
+function isEncryptedSecret(value) {
+  return String(value || '').startsWith('enc:')
+}
+
 function channelKeys(backup, channelId) {
   return (backup.channel_keys || [])
     .filter((key) => key.channel_id === channelId && key.enabled !== false && key.channel_key)
     .sort((a, b) => (a.priority || 0) - (b.priority || 0))
 }
 
-// Convert a simple Octopus match_regex into Sepia glob patterns. Only literal
-// alternations and a trailing ".*" are representable; real regex metacharacters
-// return null so the caller keeps the slug pattern and discloses the loss.
+// Per-key model scopes (channel_keys.supported_models → provider key_models).
+// Entries follow secret order and omit unscoped keys (NULL = every model).
+function keyScopes(keys) {
+  return keys
+    .filter((key) => splitModels(key.supported_models).length > 0)
+    .map((key) => ({ secret: key.channel_key, models: splitModels(key.supported_models) }))
+}
+
+// Octopus base_urls carry a suffix_mode that rewrites the stored address at
+// relay time; Sepia stores the address verbatim and appends its own version
+// segment. "custom" strips a known OpenAI endpoint path so pasted full
+// endpoint URLs land on the same upstream (mirrors trimKnownOpenAIEndpointPath).
+const OPENAI_ENDPOINT_SUFFIXES = ['/v1/chat/completions', '/chat/completions', '/v1/responses', '/responses', '/v1/embeddings', '/embeddings']
+function normalizeEndpoint(entry, protocol) {
+  let url = String((entry && entry.url) || '').trim().replace(/\/+$/, '')
+  const mode = String((entry && entry.suffix_mode) || '').trim().toLowerCase()
+  if (mode === 'custom' && (protocol === 'openai' || protocol === 'openai-responses')) {
+    const lower = url.toLowerCase()
+    for (const suffix of OPENAI_ENDPOINT_SUFFIXES) {
+      if (lower.endsWith(suffix)) { url = url.slice(0, url.length - suffix.length).replace(/\/+$/, ''); break }
+    }
+  }
+  return url
+}
+
+// Convert an Octopus match_regex into Sepia glob patterns. Octopus matches
+// UNANCHORED (regexp2 MatchString), so every glob is wrapped in `*…*` unless
+// the source anchors that side; literal alternations and ".*" runs are
+// representable. Real regex metacharacters return null so the caller keeps
+// the slug pattern and discloses the loss.
 function regexToGlobs(regex) {
   let source = String(regex || '').trim()
   if (!source) return null
-  source = source.replace(/^\^/, '').replace(/\$$/, '')
-  if (/[+?()[\]{}\\]/.test(source) || /\.(?!\*$)/.test(source.replace(/\.\*$/, ''))) return null
+  const anchoredStart = source.startsWith('^')
+  const anchoredEnd = source.endsWith('$') && !source.endsWith('\\$')
+  if (anchoredStart) source = source.slice(1)
+  if (anchoredEnd) source = source.slice(0, -1)
+  if (/[+?()[\]{}\\]/.test(source)) return null
   const branches = source.split('|')
   const globs = []
   for (const branch of branches) {
     const trimmed = branch.trim()
     if (!trimmed) return null
-    if (/[.*]/.test(trimmed.replace(/\.\*$/, ''))) return null
-    globs.push(trimmed.endsWith('.*') ? trimmed.slice(0, -2) + '*' : trimmed)
+    // ".*" runs become "*"; any other dot is a regex metacharacter.
+    const body = trimmed.split('.*').join('\u0000')
+    if (/[.*]/.test(body)) return null
+    const glob = body.split('\u0000').join('*')
+    globs.push((anchoredStart ? '' : '*') + glob + (anchoredEnd ? '' : '*'))
   }
   return globs
 }
@@ -140,6 +192,13 @@ function dedupeByKey(rules, keyOf) {
   return rules.filter((rule, index) => lastIndex.get(keyOf(rule)) === index)
 }
 
+// HTTP token characters (RFC 7230 tchar) — mirrors HeaderName::from_bytes so
+// an invalid name is disclosed here instead of failing the whole save at the
+// gateway.
+function isValidHeaderName(name) {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)
+}
+
 function mapCustomHeaders(list, skipped, providerName) {
   const rules = []
   for (const entry of Array.isArray(list) ? list : []) {
@@ -148,6 +207,14 @@ function mapCustomHeaders(list, skipped, providerName) {
     if (!name) { skipped.push({ kind: 'rewrite', name: providerName, reason: 'custom_header with an empty name' }); continue }
     if (REWRITE_RESERVED_HEADERS.indexOf(name.toLowerCase()) >= 0) {
       skipped.push({ kind: 'rewrite', name: providerName, reason: `custom_header ${name} is a reserved header and cannot be migrated` })
+      continue
+    }
+    if (!isValidHeaderName(name)) {
+      skipped.push({ kind: 'rewrite', name: providerName, reason: `custom_header ${name} is not a valid HTTP header name` })
+      continue
+    }
+    if (/[\r\n]/.test(value)) {
+      skipped.push({ kind: 'rewrite', name: providerName, reason: `custom_header ${name} value must be a single line` })
       continue
     }
     rules.push({ name, value })
@@ -302,10 +369,14 @@ function mapProviders(backup, existingProviders, existingGroups) {
   const requests = []
   const skipped = []
   const providerMap = new Map()
-  const existingByKey = new Map((existingProviders || []).map((provider) => [`${provider.name}\u0000${provider.endpoint}`, provider]))
+  // Index by the normalized endpoint too: a provider imported by an older
+  // plugin version stored the raw address (e.g. with a /chat/completions
+  // suffix); re-import must reuse it, not create a duplicate.
+  const endpointKey = (endpoint, protocol) => normalizeEndpoint({ url: endpoint, suffix_mode: 'custom' }, protocol || 'openai')
+  const existingByKey = new Map((existingProviders || []).map((provider) => [`${provider.name}\u0000${endpointKey(provider.endpoint, provider.protocol)}`, provider]))
   // A renamed collision (e.g. "Dup (2)") no longer matches the raw channel name,
   // so also index by endpoint: one endpoint maps to exactly one provider.
-  const existingByEndpoint = new Map((existingProviders || []).map((provider) => [provider.endpoint, provider]))
+  const existingByEndpoint = new Map((existingProviders || []).map((provider) => [endpointKey(provider.endpoint, provider.protocol), provider]))
   const usedNames = new Set((existingProviders || []).map((provider) => provider.name))
   const knownGroups = new Set((existingGroups || []).map((group) => group.id))
   let rewriteRules = 0
@@ -321,15 +392,25 @@ function mapProviders(backup, existingProviders, existingGroups) {
 
   for (const channel of backup.channels || []) {
     const rawName = String(channel.name || `channel-${channel.id}`).trim() || `channel-${channel.id}`
-    const urls = baseUrls(channel)
-    const keys = channelKeys(backup, channel.id)
-    const models = splitModels(channel.model)
     const protocol = protocolFor(channel.type)
     if (protocol === null) { skipped.push({ kind: 'provider', name: rawName, reason: `unsupported channel type ${channel.type}` }); continue }
-    if (urls.length === 0 || keys.length === 0 || models.length === 0) { skipped.push({ kind: 'provider', name: rawName, reason: 'missing endpoint, key or model' }); continue }
+    const urls = baseUrls(channel).map((url) => normalizeEndpoint({ url, suffix_mode: suffixModeOf(channel, url) }, protocol)).filter(Boolean)
+    // v1 dumps export enc: ciphertext that this gateway can never decrypt;
+    // those keys are dropped with a disclosure instead of stored dead.
+    const allKeys = channelKeys(backup, channel.id)
+    const encrypted = allKeys.filter((key) => isEncryptedSecret(key.channel_key)).length
+    if (encrypted) skipped.push({ kind: 'provider', name: rawName, reason: `${encrypted} key(s) are enc: ciphertext from a v1 backup; re-export with Octopus v2 (plaintext) to migrate them` })
+    const keys = allKeys.filter((key) => !isEncryptedSecret(key.channel_key))
+    const models = splitModels(channel.model).concat(splitModels(channel.custom_model))
+    const uniqueModels = Array.from(new Set(models))
+    if (urls.length === 0 || keys.length === 0 || uniqueModels.length === 0) { skipped.push({ kind: 'provider', name: rawName, reason: 'missing endpoint, key or model' }); continue }
+    if (Number(channel.pool_id) > 0) skipped.push({ kind: 'provider', name: rawName, reason: 'pool_id account pools have no Sepia equivalent; only inline channel keys are imported' })
+    if (Number(channel.node_id) > 0) skipped.push({ kind: 'provider', name: rawName, reason: 'node_id bound channels relay through an Octopus node; the imported provider talks to the endpoint directly' })
+    if (channel.proxy === true || (channel.proxy_mode && channel.proxy_mode !== 'direct')) skipped.push({ kind: 'provider', name: rawName, reason: 'channel proxy settings are not migrated; bind a Sepia proxy pool manually if needed' })
     const rewrite = mapRewrite(channel, rawName)
     skipped.push(...rewrite.skipped)
     rewriteRules += rewrite.count
+    const scopes = keyScopes(keys)
     const reuse = existingByKey.get(`${rawName}\u0000${urls[0]}`) || existingByEndpoint.get(urls[0])
     if (reuse) {
       providerMap.set(channel.id, reuse.name)
@@ -357,16 +438,16 @@ function mapProviders(backup, existingProviders, existingGroups) {
     if (urls.length === 1) {
       requests.push({
         path: '/api/v1/providers', method: 'POST', kind: 'provider', name,
-        body: { name, protocol, endpoint: urls[0], models, secret: secrets[0], secrets, group_id: groupId, enabled, mode: 'single', ...rewrite.fields },
+        body: { name, protocol, endpoint: urls[0], models: uniqueModels, secret: secrets[0], secrets, key_models: scopes, group_id: groupId, enabled, mode: 'single', ...rewrite.fields },
       })
     } else {
       requests.push({
         path: '/api/v1/providers', method: 'POST', kind: 'provider', name,
         body: {
-          name, protocol, endpoint: urls[0], models, secret: secrets[0], secrets, group_id: groupId, enabled, mode: 'unified',
+          name, protocol, endpoint: urls[0], models: uniqueModels, secret: secrets[0], secrets, key_models: scopes, group_id: groupId, enabled, mode: 'unified',
           // Every address gets the full key set (Octopus keys are channel-level).
           // Top-level secret/secrets mirror the first address (backend requires them).
-          endpoints: urls.map((url) => ({ endpoint: url, secrets })),
+          endpoints: urls.map((url) => ({ endpoint: url, secrets, key_models: scopes })),
           ...rewrite.fields,
         },
       })
@@ -408,11 +489,20 @@ function mapRoutes(backup, providerMap, existingRoutes) {
     const baseSlug = slugify(group.name)
     if (existingSlugs.has(baseSlug)) continue
     const slug = uniqueSlug(group.name, usedSlugs)
-    const strategy = strategyFor(group.mode)
+    const label = String(group.name || slug)
+    const strategy = strategyFor(group.mode, group.session_keep_time)
+    // Per-route knobs with no Sepia equivalent (its budgets are gateway-wide
+    // settings and it has no condition/thinking/outbound-format routing).
+    if (Number(group.session_keep_time) > 0) skipped.push({ kind: 'route', name: label, reason: `session_keep_time ${group.session_keep_time}s mapped to sticky (last success first); the TTL itself is not migrated` })
+    if (Number(group.first_token_time_out) > 0 || Number(group.attempt_time_out) > 0) skipped.push({ kind: 'route', name: label, reason: 'per-group timeouts are not migrated; Sepia timeouts are gateway-wide settings (Settings → Routing)' })
+    if (String(group.condition || '').trim()) skipped.push({ kind: 'route', name: label, reason: 'condition routing has no Sepia equivalent and is not migrated' })
+    if (group.thinking_mode && group.thinking_mode !== 'auto') skipped.push({ kind: 'route', name: label, reason: `thinking_mode ${group.thinking_mode} is not migrated` })
+    const format = String(group.outbound_format || '')
+    if (format && format !== 'chat' && format !== 'responses' && format !== 'messages') skipped.push({ kind: 'route', name: label, reason: `outbound_format ${format} is not migrated; Sepia always tries both endpoint legs` })
     let patterns = [slug]
     const globs = regexToGlobs(group.match_regex)
     if (globs && globs.length) patterns = [slug, ...globs]
-    else if (String(group.match_regex || '').trim()) skipped.push({ kind: 'route', name: String(group.name || slug), reason: 'match_regex too complex for glob; only slug pattern imported' })
+    else if (String(group.match_regex || '').trim()) skipped.push({ kind: 'route', name: label, reason: 'match_regex too complex for glob; only slug pattern imported' })
     requests.push({
       path: '/api/v1/routes', method: 'POST', kind: 'route', slug,
       body: {
@@ -426,25 +516,29 @@ function mapRoutes(backup, providerMap, existingRoutes) {
   return { requests, skipped }
 }
 
-// llm_infos → pricing requests keyed by provider id + model.
+// llm_infos → pricing requests keyed by provider id + model. Cache-read and
+// cache-write prices ($/M tokens) ride along when configured (0 = unset).
 function mapPrices(backup, providerMap) {
   const prices = new Map()
   for (const info of backup.llm_infos || []) {
     const input = priceMicros(info.input)
     const output = priceMicros(info.output)
-    if (input > 0 && output > 0) prices.set(String(info.name), { input, output })
+    if (input > 0 && output > 0) {
+      prices.set(String(info.name), { input, output, cacheRead: priceMicros(info.cache_read), cacheWrite: priceMicros(info.cache_write) })
+    }
   }
   const requests = []
   for (const channel of backup.channels || []) {
     const providerId = providerMap.get(channel.id)
     if (providerId == null) continue
-    for (const model of splitModels(channel.model)) {
+    const models = Array.from(new Set(splitModels(channel.model).concat(splitModels(channel.custom_model))))
+    for (const model of models) {
       const price = prices.get(model)
       if (!price) continue
-      requests.push({
-        path: '/api/v1/models/pricing', method: 'POST', kind: 'price', providerId,
-        body: { provider_id: providerId, model, input_price_micros: price.input, output_price_micros: price.output },
-      })
+      const body = { provider_id: providerId, model, input_price_micros: price.input, output_price_micros: price.output }
+      if (price.cacheRead > 0) body.cache_read_price_micros = price.cacheRead
+      if (price.cacheWrite > 0) body.cache_write_price_micros = price.cacheWrite
+      requests.push({ path: '/api/v1/models/pricing', method: 'POST', kind: 'price', providerId, body })
     }
   }
   return requests
@@ -484,6 +578,7 @@ function mapKeys(backup, providerMap, existingKeys) {
     // Idempotent re-import: a key with the same name already exists (its token
     // hash is unique), so skip recreation rather than failing on UNIQUE.
     if (existingNames.has(name)) { skipped.push({ kind: 'key', name, reason: 'already exists' }); continue }
+    if (isEncryptedSecret(key.api_key)) { skipped.push({ kind: 'key', name, reason: 'api_key is enc: ciphertext from a v1 backup; re-export with Octopus v2 (plaintext) to migrate it' }); continue }
     const expireAt = Number(key.expire_at) || 0
     if (expireAt > 0 && expireAt * 1000 <= now) { skipped.push({ kind: 'key', name, reason: 'already expired' }); continue }
     const supported = splitModels(key.supported_models)
@@ -529,22 +624,78 @@ function mapKeys(backup, providerMap, existingKeys) {
   return { requests, skipped, policies }
 }
 
+// Backup `settings` rows → one POST /settings request with only the values
+// that have a Sepia equivalent AND differ from the stored gateway settings
+// (re-imports stay idempotent). Everything else is disclosed.
+// - relay_max_total_attempts → max_attempts (total attempt cap; 0/absent
+//   means Octopus's built-in 64, beyond Sepia's 0–16 range → disclosed).
+// - relay_log_content_enabled → log_bodies (request/response body capture).
+// - relay_log_keep_period (with keep enabled) → body_retention_days.
+const SETTING_KEYS_DISCLOSED = [
+  'relay_retry_count', 'relay_route_retries', 'ratelimit_cooldown',
+  'circuit_breaker_threshold', 'circuit_breaker_cooldown', 'key_selection_strategy',
+  'retry_empty_output', 'rate_limit_hold_enabled',
+]
+function mapSettings(backup, existingSettings) {
+  const skipped = []
+  const stored = existingSettings || {}
+  const rows = new Map((backup.settings || []).map((row) => [String(row.key), String(row.value == null ? '' : row.value)]))
+  const body = {}
+  const changes = []
+  const put = (key, value, label) => {
+    if (stored[key] === value) return
+    body[key] = value
+    changes.push(`${label}: ${JSON.stringify(stored[key] === undefined ? null : stored[key])} → ${JSON.stringify(value)}`)
+  }
+  if (rows.has('relay_max_total_attempts')) {
+    const raw = Number(rows.get('relay_max_total_attempts'))
+    if (Number.isInteger(raw) && raw >= 1 && raw <= 16) {
+      put('max_attempts', raw, 'relay_max_total_attempts → max_attempts')
+    } else if (raw > 16) {
+      skipped.push({ kind: 'setting', name: 'relay_max_total_attempts', reason: `value ${raw} exceeds Sepia's max_attempts range (0–16); set it manually if needed` })
+    }
+    // 0/absent = Octopus built-in default 64: nothing to migrate.
+  }
+  if (rows.has('relay_log_content_enabled')) {
+    const enabled = rows.get('relay_log_content_enabled') === 'true'
+    put('log_bodies', enabled, 'relay_log_content_enabled → log_bodies')
+  }
+  if (rows.has('relay_log_keep_period') && rows.get('relay_log_keep_enabled') !== 'false') {
+    const days = Number(rows.get('relay_log_keep_period'))
+    if (Number.isInteger(days) && days >= 1 && days <= 3650) {
+      put('body_retention_days', days, 'relay_log_keep_period → body_retention_days')
+    } else if (days > 3650) {
+      skipped.push({ kind: 'setting', name: 'relay_log_keep_period', reason: `value ${days} exceeds Sepia's body_retention_days range (0–3650)` })
+    }
+  }
+  for (const key of SETTING_KEYS_DISCLOSED) {
+    if (rows.has(key)) skipped.push({ kind: 'setting', name: key, reason: 'no Sepia equivalent; not migrated' })
+  }
+  const requests = Object.keys(body).length
+    ? [{ path: '/api/v1/settings', method: 'POST', kind: 'settings', name: 'gateway settings', body }]
+    : []
+  return { requests, skipped, changes }
+}
+
 // Full plan: ordered phases. Providers must exist before routes/prices; the UI
 // resolves providerMap names to ids after the provider phase, then runs the
 // route/price phases with id-based requests. Key policies follow key creation.
 function buildPlan(backup, existing) {
   const providers = mapProviders(backup, existing.providers, existing.groups)
   const keys = mapKeys(backup, providers.providerMap, existing.keys)
+  const settings = mapSettings(backup, existing.settings)
   return {
     providerMap: providers.providerMap,
     policies: keys.policies,
-    skipped: [...providers.skipped, ...keys.skipped],
+    skipped: [...providers.skipped, ...keys.skipped, ...settings.skipped],
     rewrite: providers.rewrite,
+    settings: { changes: settings.changes },
     phases: [
       { id: 'providers', requests: providers.requests },
       { id: 'routes', requests: [], source: 'routes' },
       { id: 'prices', requests: [], source: 'prices' },
       { id: 'keys', requests: keys.requests },
+      { id: 'settings', requests: settings.requests },
     ],
   }
 }
@@ -564,9 +715,10 @@ function resolvePhases(plan, backup, providerIds, existingRoutes) {
 
   return {
     slugify, uniqueSlug, uniqueName, protocolFor, splitModels, priceMicros, strategyFor, regexToGlobs,
+    isEncryptedSecret, keyScopes, normalizeEndpoint, isValidHeaderName,
     REWRITE_RESERVED_HEADERS, CODEX_HEADERS, rustRegexCompatible, mapCustomHeaders, mapParamDefaults,
     mapPromptRules, mapRewrite, canonicalRewrite, providerUpdateBody,
-    mapProviders, mapRoutes, mapPrices, mapKeys, categoryModels, buildPlan, resolvePhases,
+    mapProviders, mapRoutes, mapPrices, mapKeys, mapSettings, categoryModels, buildPlan, resolvePhases,
   }
 })()
 if (typeof window !== 'undefined') window.OctopusMapping = OctopusMapping
