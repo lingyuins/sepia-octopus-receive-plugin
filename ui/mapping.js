@@ -62,16 +62,16 @@ function priceMicros(value) {
 }
 
 // Octopus group mode → Sepia routing strategy id.
-// 3 failover → priority (saved order). 5 auto (success-rate driven) maps to
-// p2c, Sepia's load-aware approximation; a group with session_keep_time > 0
-// is sticky instead (the TTL itself has no Sepia equivalent — disclosed).
+// 3 failover → priority (saved order). 5 auto maps to latency as an
+// approximation with failure penalties and cold-start exploration. Sticky is
+// route-wide last-success-first, not Octopus's per-key/model session with TTL.
 function strategyFor(mode, sessionKeepTime) {
   if (Number(sessionKeepTime) > 0) return 'sticky'
   switch (mode) {
     case 1: return 'round-robin'
     case 2: return 'random'
     case 4: return 'weighted'
-    case 5: return 'p2c'
+    case 5: return 'latency'
     default: return 'priority'
   }
 }
@@ -333,38 +333,39 @@ function canonicalRewrite(source) {
   return JSON.stringify({ headers, param_replace: paramReplace, prompt_replace: promptReplace, param_defaults: paramDefaults })
 }
 
-// PUT body for a provider that already exists: re-send its current identity
-// (name/protocol/endpoint/models/group/enabled/mode, unified addresses) with
-// empty secrets so stored keys are untouched, plus the migrated rewrite arrays.
-function providerUpdateBody(provider, fields) {
+// Preserve identity, addresses, existing models and credentials on reuse.
+// Top-level key_models updates matching stored keys; empty secrets never add
+// keys. Models are additive so an import cannot prune unrelated route members.
+function providerUpdateBody(provider, fields, models = provider.models, scopes = [], endpoint = provider.endpoint) {
   const body = {
     name: provider.name,
     protocol: provider.protocol,
-    endpoint: provider.endpoint,
-    models: provider.models,
+    endpoint,
+    models,
     group_id: provider.group_id || 'official',
     enabled: provider.enabled !== false,
     mode: provider.mode || 'single',
     plugin_id: provider.plugin_id == null ? null : provider.plugin_id,
     secret: '',
     secrets: [],
-    headers: fields.headers,
-    param_replace: fields.param_replace,
-    prompt_replace: fields.prompt_replace,
-    param_defaults: fields.param_defaults,
+    key_models: scopes,
+    headers: fields.headers || [],
+    param_replace: fields.param_replace || [],
+    prompt_replace: fields.prompt_replace || [],
+    param_defaults: fields.param_defaults || [],
   }
   if (body.mode === 'unified') {
     body.endpoints = (Array.isArray(provider.endpoints) ? provider.endpoints : [])
-      .map((entry) => ({ endpoint: entry.endpoint, secrets: [] }))
+      .map((entry, index) => ({ endpoint: index === 0 ? endpoint : entry.endpoint, secrets: [] }))
   }
   return body
 }
 
 // channels + channel_keys + channel_groups → group/provider create requests.
 // Existing providers (by name) and groups (by id) are reused, making re-imports
-// idempotent; a reused provider additionally gets a PUT when the channel's
-// rewrite rules differ from what is stored. providerMap maps Octopus channel
-// id → the Sepia provider name.
+// idempotent in effect; reused providers gain missing models and matching key
+// scopes without adding credentials. Rewriting is updated only when the backup
+// supplies rules. providerMap maps Octopus channel id → Sepia provider name.
 function mapProviders(backup, existingProviders, existingGroups) {
   const requests = []
   const skipped = []
@@ -405,7 +406,7 @@ function mapProviders(backup, existingProviders, existingGroups) {
     const uniqueModels = Array.from(new Set(models))
     if (urls.length === 0 || keys.length === 0 || uniqueModels.length === 0) { skipped.push({ kind: 'provider', name: rawName, reason: 'missing endpoint, key or model' }); continue }
     if (Number(channel.pool_id) > 0) skipped.push({ kind: 'provider', name: rawName, reason: 'pool_id account pools have no Sepia equivalent; only inline channel keys are imported' })
-    if (Number(channel.node_id) > 0) skipped.push({ kind: 'provider', name: rawName, reason: 'node_id bound channels relay through an Octopus node; the imported provider talks to the endpoint directly' })
+    if (Number(channel.node_id) > 0) skipped.push({ kind: 'provider', name: rawName, reason: 'node_id transport is not migrated; the stored node-local endpoint is unusable without Octopus and must be replaced before enabling this provider' })
     if (channel.proxy === true || (channel.proxy_mode && channel.proxy_mode !== 'direct')) skipped.push({ kind: 'provider', name: rawName, reason: 'channel proxy settings are not migrated; bind a Sepia proxy pool manually if needed' })
     const rewrite = mapRewrite(channel, rawName)
     skipped.push(...rewrite.skipped)
@@ -414,19 +415,20 @@ function mapProviders(backup, existingProviders, existingGroups) {
     const reuse = existingByKey.get(`${rawName}\u0000${urls[0]}`) || existingByEndpoint.get(urls[0])
     if (reuse) {
       providerMap.set(channel.id, reuse.name)
-      if (rewrite.count === 0) continue
-      // A reused provider still needs the channel's rewriting migrated. Re-send
-      // its identity with empty secrets (keys untouched); skip the request when
-      // the stored rules already match, keeping re-imports idempotent.
       if (reuse.id == null || !reuse.protocol || !reuse.endpoint || !Array.isArray(reuse.models)) {
-        skipped.push({ kind: 'rewrite', name: reuse.name, reason: 'existing provider is missing protocol/models; rewrite rules not updated' })
+        if (rewrite.count || scopes.length) skipped.push({ kind: 'provider', name: reuse.name, reason: 'existing provider is missing protocol/models; configuration not updated' })
         continue
       }
-      if (canonicalRewrite(reuse) === canonicalRewrite(rewrite.fields)) continue
-      rewriteUpdates += 1
+      const models = Array.from(new Set([...reuse.models, ...uniqueModels]))
+      const rewriteChanged = rewrite.count > 0 && canonicalRewrite(reuse) !== canonicalRewrite(rewrite.fields)
+      const endpointChanged = reuse.endpoint !== urls[0]
+      // The read API hides secrets, so scoped keys cannot be compared by
+      // identity. Reapply by secret at the host; never guess from key position.
+      if (!rewriteChanged && models.length === reuse.models.length && !scopes.length && !endpointChanged) continue
+      if (rewriteChanged) rewriteUpdates += 1
       requests.push({
         path: `/api/v1/providers/${reuse.id}`, method: 'PUT', kind: 'provider-update', name: reuse.name,
-        body: providerUpdateBody(reuse, rewrite.fields),
+        body: providerUpdateBody(reuse, rewrite.count ? rewrite.fields : reuse, models, scopes, urls[0]),
       })
       continue
     }
@@ -493,7 +495,8 @@ function mapRoutes(backup, providerMap, existingRoutes) {
     const strategy = strategyFor(group.mode, group.session_keep_time)
     // Per-route knobs with no Sepia equivalent (its budgets are gateway-wide
     // settings and it has no condition/thinking/outbound-format routing).
-    if (Number(group.session_keep_time) > 0) skipped.push({ kind: 'route', name: label, reason: `session_keep_time ${group.session_keep_time}s mapped to sticky (last success first); the TTL itself is not migrated` })
+    if (Number(group.session_keep_time) > 0) skipped.push({ kind: 'route', name: label, reason: `session_keep_time ${group.session_keep_time}s mapped to route-wide sticky (last success first); TTL, per-key/model isolation and the underlying mode are not preserved` })
+    else if (Number(group.mode) === 5) skipped.push({ kind: 'route', name: label, reason: 'auto mapped to latency (failure-penalized EWMA and cold-start exploration), not success-rate routing' })
     if (Number(group.first_token_time_out) > 0 || Number(group.attempt_time_out) > 0) skipped.push({ kind: 'route', name: label, reason: 'per-group timeouts are not migrated; Sepia timeouts are gateway-wide settings (Settings → Routing)' })
     if (String(group.condition || '').trim()) skipped.push({ kind: 'route', name: label, reason: 'condition routing has no Sepia equivalent and is not migrated' })
     if (group.thinking_mode && group.thinking_mode !== 'auto') skipped.push({ kind: 'route', name: label, reason: `thinking_mode ${group.thinking_mode} is not migrated` })
@@ -631,11 +634,12 @@ function mapKeys(backup, providerMap, existingKeys) {
 //   means Octopus's built-in 64, beyond Sepia's 0–16 range → disclosed).
 // - relay_log_content_enabled → log_bodies (request/response body capture).
 // - relay_log_keep_period (with keep enabled) → body_retention_days.
-const SETTING_KEYS_DISCLOSED = [
-  'relay_retry_count', 'relay_route_retries', 'ratelimit_cooldown',
-  'circuit_breaker_threshold', 'circuit_breaker_cooldown', 'key_selection_strategy',
-  'retry_empty_output', 'rate_limit_hold_enabled',
-]
+const SETTING_DEFAULTS_DISCLOSED = {
+  relay_retry_count: '3', relay_route_retries: '2', ratelimit_cooldown: '300',
+  circuit_breaker_threshold: '5', circuit_breaker_cooldown: '60',
+  retry_empty_output: 'true', rate_limit_hold_enabled: 'false',
+}
+const GATEWAY_SETTING_DEFAULTS = { max_attempts: 3, log_bodies: false, body_retention_days: 0 }
 function mapSettings(backup, existingSettings) {
   const skipped = []
   const stored = existingSettings || {}
@@ -643,9 +647,10 @@ function mapSettings(backup, existingSettings) {
   const body = {}
   const changes = []
   const put = (key, value, label) => {
-    if (stored[key] === value) return
+    const current = stored[key] === undefined ? GATEWAY_SETTING_DEFAULTS[key] : stored[key]
+    if (current === value) return
     body[key] = value
-    changes.push(`${label}: ${JSON.stringify(stored[key] === undefined ? null : stored[key])} → ${JSON.stringify(value)}`)
+    changes.push(`${label}: ${JSON.stringify(current)} → ${JSON.stringify(value)}`)
   }
   if (rows.has('relay_max_total_attempts')) {
     const raw = Number(rows.get('relay_max_total_attempts'))
@@ -668,8 +673,11 @@ function mapSettings(backup, existingSettings) {
       skipped.push({ kind: 'setting', name: 'relay_log_keep_period', reason: `value ${days} exceeds Sepia's body_retention_days range (0–3650)` })
     }
   }
-  for (const key of SETTING_KEYS_DISCLOSED) {
-    if (rows.has(key)) skipped.push({ kind: 'setting', name: key, reason: 'no Sepia equivalent; not migrated' })
+  for (const [key, defaultValue] of Object.entries(SETTING_DEFAULTS_DISCLOSED)) {
+    if (rows.has(key) && rows.get(key) !== defaultValue) skipped.push({ kind: 'setting', name: key, reason: 'no Sepia equivalent; not migrated' })
+  }
+  if (rows.has('key_selection_strategy') && rows.get('key_selection_strategy') !== 'priority') {
+    skipped.push({ kind: 'setting', name: 'key_selection_strategy', reason: 'not migrated; Sepia selects keys in saved order rather than by cost/availability/speed' })
   }
   const requests = Object.keys(body).length
     ? [{ path: '/api/v1/settings', method: 'POST', kind: 'settings', name: 'gateway settings', body }]

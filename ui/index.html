@@ -131,10 +131,11 @@
   })
 
   function renderPreview() {
+    var providerRequests = phaseRequests('providers')
     var labels = {
       providers: 'Providers',
       rewrite: 'Rewrite rules',
-      rewriteUpdates: 'Rewrite updates',
+      providerUpdates: 'Provider updates',
       routes: 'Routes',
       prices: 'Prices',
       keys: 'API keys',
@@ -148,10 +149,10 @@
     var summary = plan.rewrite || { rules: 0, updates: 0, skipped: 0 }
     var changes = (plan.settings && plan.settings.changes) || []
     var known = {
-      providers: plan.phases[0].requests.length - summary.updates,
+      providers: providerRequests.filter(function (request) { return request.kind === 'provider' }).length,
       rewrite: summary.rules,
-      rewriteUpdates: summary.updates,
-      keys: plan.phases[3].requests.length,
+      providerUpdates: providerRequests.filter(function (request) { return request.kind === 'provider-update' }).length,
+      keys: phaseRequests('keys').length,
       settings: changes.length,
     }
     Object.keys(labels).forEach(function (id) {
@@ -172,6 +173,10 @@
     }
     changes.forEach(function (change) { logLine('setting ' + change) })
     if (changes.length) logLine('Settings apply only when the "Import gateway settings" box is checked.', 'ok')
+  }
+
+  function phaseRequests(id) {
+    return plan.phases.find(function (phase) { return phase.id === id }).requests
   }
 
   resetBtn.addEventListener('click', function () {
@@ -233,18 +238,18 @@
     refreshProviders().then(function () {
       // Run the provider phase first (groups + providers), then resolve route,
       // price and key-policy phases against the live provider ids.
-      total = plan.phases[0].requests.length
+      total = phaseRequests('providers').length
       progress.max = total || 1
       setPhase('providers')
-      return runRequests(plan.phases[0].requests, 'providers').then(refreshProviders)
+      return runRequests(phaseRequests('providers'), 'providers').then(refreshProviders)
     }).then(function () {
       var resolved = M.resolvePhases(plan, backup, providerIds, existing.routes)
       ;(resolved.routes.skipped || []).forEach(function (item) { logLine('skip route ' + item.name + ': ' + item.reason, 'err') })
       var phases = [
         { id: 'routes', requests: resolved.routes.requests },
         { id: 'prices', requests: importPrices ? resolved.prices : [] },
-        { id: 'keys', requests: importKeys ? plan.phases[3].requests : [] },
-        { id: 'settings', requests: importSettings ? plan.phases[4].requests : [] },
+        { id: 'keys', requests: importKeys ? phaseRequests('keys') : [] },
+        { id: 'settings', requests: importSettings ? phaseRequests('settings') : [] },
       ]
       total += phases.reduce(function (sum, phase) { return sum + phase.requests.length }, 0)
       progress.max = total || 1

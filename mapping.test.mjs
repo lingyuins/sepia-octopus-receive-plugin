@@ -85,7 +85,7 @@ test('protocolFor maps anthropic/gemini and rejects unsupported types', () => {
   assert.equal(M.protocolFor(9), null) // Codex
   assert.equal(M.strategyFor(4), 'weighted')
   assert.equal(M.strategyFor(1), 'round-robin')
-  assert.equal(M.strategyFor(5), 'p2c')
+  assert.equal(M.strategyFor(5), 'latency')
   assert.equal(M.strategyFor(3), 'priority')
   assert.equal(M.strategyFor(4, 600), 'sticky') // session affinity wins over mode
   assert.equal(M.strategyFor(3, 0), 'priority')
@@ -313,9 +313,10 @@ test('mapProviders normalizes custom suffix_mode endpoints and reuses raw-stored
   assert.equal(fresh.requests.find((request) => request.kind === 'provider').body.endpoint, 'https://p') // mirrors Octopus trimKnownOpenAIEndpointPath; Sepia re-appends /v1
   // A provider stored by an older plugin version keeps the raw address; the
   // re-import must reuse it instead of creating a duplicate.
-  const reused = M.mapProviders(pasted, [{ name: 'Pasted', id: 5, endpoint: 'https://p/v1/chat/completions' }], [])
+  const reused = M.mapProviders(pasted, [{ name: 'Pasted', id: 5, endpoint: 'https://p/v1/chat/completions', protocol: 'openai', models: ['m'] }], [])
   assert.equal(reused.requests.filter((request) => request.kind === 'provider').length, 0)
   assert.equal(reused.providerMap.get(1), 'Pasted')
+  assert.equal(reused.requests.find((request) => request.kind === 'provider-update').body.endpoint, 'https://p')
   // Non-custom modes keep the address verbatim (Sepia appends its own /v1).
   assert.equal(M.normalizeEndpoint({ url: 'https://x/v1/chat/completions' }, 'openai'), 'https://x/v1/chat/completions')
 })
@@ -387,6 +388,7 @@ test('mapRoutes maps sticky sessions and discloses per-group knobs', () => {
   assert.match(reasons, /condition routing/)
   assert.match(reasons, /thinking_mode off/)
   assert.match(reasons, /outbound_format raw/)
+  assert.match(reasons, /per-key\/model isolation/)
   // Standard formats and auto thinking are not disclosed.
   const plain = M.mapRoutes({
     groups: [{ id: 2, name: 'Plain', mode: 3, endpoint_type: 'chat', thinking_mode: 'auto', outbound_format: 'responses' }],
@@ -420,8 +422,8 @@ test('mapSettings migrates equivalent settings and discloses the rest', () => {
       { key: 'relay_log_content_enabled', value: 'true' },
       { key: 'relay_log_keep_enabled', value: 'true' },
       { key: 'relay_log_keep_period', value: '30' },
-      { key: 'relay_retry_count', value: '3' },
-      { key: 'circuit_breaker_threshold', value: '5' },
+      { key: 'relay_retry_count', value: '4' },
+      { key: 'circuit_breaker_threshold', value: '6' },
     ],
   }
   const { requests, skipped, changes } = M.mapSettings(withSettings, {})
@@ -440,6 +442,63 @@ test('mapSettings migrates equivalent settings and discloses the rest', () => {
   // Retention off in Octopus → no retention migration.
   const keepOff = M.mapSettings({ settings: [{ key: 'relay_log_keep_enabled', value: 'false' }, { key: 'relay_log_keep_period', value: '30' }] }, {})
   assert.equal(keepOff.requests.length, 0)
+})
+
+test('reuse adds custom models and scopes without replacing stored configuration or credentials', () => {
+  const source = {
+    channels: [{ id: 1, name: 'Existing', type: 0, base_urls: [{ url: 'https://s/v1' }], model: 'm1', custom_model: 'm2' }],
+    channel_keys: [{ channel_id: 1, channel_key: 'shared', supported_models: 'm1,m2' }],
+  }
+  const stored = {
+    id: 7, name: 'Existing', protocol: 'openai', endpoint: 'https://s/v1',
+    models: ['local-only', 'm1'], group_id: 'official', enabled: false, mode: 'unified',
+    proxy_pool_id: 9, headers: [{ name: 'X-Local', value: 'keep' }],
+    endpoints: [{ endpoint: 'https://s/v1' }, { endpoint: 'https://s2/v1' }],
+  }
+  const mapped = M.mapProviders(source, [stored], [])
+  const update = mapped.requests.find((item) => item.kind === 'provider-update')
+  assert.ok(update, 'a reused provider still gains custom models and key scopes')
+  assert.deepEqual(update.body.models, ['local-only', 'm1', 'm2'])
+  assert.deepEqual(update.body.key_models, [{ secret: 'shared', models: ['m1', 'm2'] }])
+  assert.deepEqual(update.body.headers, stored.headers)
+  assert.equal(update.body.enabled, false)
+  assert.deepEqual(update.body.secrets, [])
+  assert.deepEqual(update.body.endpoints, stored.endpoints.map((entry) => ({ ...entry, secrets: [] })))
+  assert.equal(update.body.proxy_pool_id, undefined, 'omission preserves the host pool binding')
+  assert.equal(mapped.rewrite.updates, 0, 'scope/model updates are not rewrite updates')
+  const again = M.mapProviders(source, [{ ...stored, models: update.body.models }], [])
+  assert.deepEqual(again.requests[0].body.key_models, update.body.key_models, 'scopes are reapplied by secret, never by position')
+})
+
+test('model-only reuse leaves saved rewrite rules intact and does not remove local models', () => {
+  const source = { channels: [{ id: 1, name: 'P', type: 0, model: 'new', base_urls: [{ url: 'https://p/v1/' }] }], channel_keys: [{ channel_id: 1, channel_key: 'k' }] }
+  const stored = { id: 1, name: 'P', protocol: 'openai', models: ['old'], endpoint: 'https://p/v1', param_defaults: [{ field: 'temperature', value: 0.3 }] }
+  const update = M.mapProviders(source, [stored], []).requests[0]
+  assert.deepEqual(update.body.models, ['old', 'new'])
+  assert.deepEqual(update.body.param_defaults, stored.param_defaults)
+  assert.equal(M.mapProviders(source, [{ ...stored, models: update.body.models }], []).requests.length, 0)
+})
+
+test('unset gateway settings use effective defaults and default Octopus retry rows do not flood warnings', () => {
+  const result = M.mapSettings({ settings: [
+    { key: 'relay_log_content_enabled', value: 'false' },
+    { key: 'relay_max_total_attempts', value: '3' },
+    { key: 'relay_retry_count', value: '3' },
+    { key: 'relay_route_retries', value: '2' },
+    { key: 'circuit_breaker_threshold', value: '5' },
+    { key: 'ratelimit_cooldown', value: '300' },
+  ] }, {})
+  assert.deepEqual(result.requests, [])
+  assert.deepEqual(result.changes, [])
+  assert.deepEqual(result.skipped, [])
+  const changed = M.mapSettings({ settings: [{ key: 'relay_retry_count', value: '9' }] }, {})
+  assert.equal(changed.skipped[0].name, 'relay_retry_count')
+})
+
+test('auto routes use failure-aware latency approximation with an explicit loss notice', () => {
+  const result = M.mapRoutes({ groups: [{ id: 1, name: 'Auto', mode: 5 }], group_items: [{ group_id: 1, channel_id: 8, model_name: 'm1' }] }, providerIds, [])
+  assert.equal(result.requests[0].body.strategy, 'latency')
+  assert.ok(result.skipped.some((item) => /not success-rate routing/.test(item.reason)))
 })
 test('mapProviders migrates custom_header and the codex header profile', () => {
   const { requests, skipped } = M.mapProviders(rewriteBackup, [], [])

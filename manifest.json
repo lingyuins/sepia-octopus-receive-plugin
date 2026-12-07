@@ -2,7 +2,7 @@
   "host_api": 1,
   "id": "octopus-receive",
   "name": "Octopus Receive",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Import an Octopus backup (channels, per-key model scopes, groups, routes, cache pricing, API keys, request rewriting, gateway settings) into Sepia through the management API.",
   "entry": "handle",
   "events": ["http.rpc", "plugin.migrate"],
